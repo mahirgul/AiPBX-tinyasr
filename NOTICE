@@ -1,0 +1,21 @@
+AiPBX-tinyasr distributes source code and prebuilt binaries derived from and
+bundling the following free software under GPL-3.0-or-later:
+
+1. tinyasr — Copyright (C) Telegram Messenger / dkaraush and contributors
+   https://github.com/dkaraush/tinyasr
+   https://huggingface.co/TelegramMessenger/TinyASR
+   Vendored from commit 39021c5372df3d311c9968583c60331e03ab097b in
+   third_party/tinyasr/ (Rust inference library only; model weights are
+   downloaded separately at runtime from HuggingFace).
+   License: GPL-3.0-or-later (see third_party/tinyasr/LICENSE)
+
+2. Silero VAD (runtime model downloaded separately, not bundled in binary)
+   https://github.com/snakers4/silero-vad
+   License: MIT
+
+3. AiPBX-tinyasr CLI and NDJSON worker wrapper (src/)
+   Copyright (C) 2026 Mahir Gul and AiPBX Contributors
+   https://github.com/mahirgul/AiPBX-tinyasr
+   License: GPL-3.0-or-later
+
+The full text of the GNU General Public License version 3 is in LICENSE.

@@ -1,0 +1,115 @@
+name: build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: tinyasr-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Rust toolchain (>= 1.85 for edition 2024)
+        run: |
+          if ! command -v rustc >/dev/null 2>&1 || [ "$(rustc --version | awk '{print $2}' | cut -d. -f2)" -lt 85 ]; then
+            if command -v rustup >/dev/null 2>&1; then
+              rustup update stable --no-self-update
+              rustup default stable
+            else
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+              echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+              export PATH="$HOME/.cargo/bin:$PATH"
+            fi
+          fi
+          rustc --version
+          cargo --version
+      - name: Run unit tests
+        run: cargo test --locked --workspace
+      - name: Build release binary
+        run: cargo build --locked --release
+      - name: Package and verify ELF isolation
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p out
+          bin="out/aipbx-tinyasr-linux-${TARGET_ARCH}"
+          install -m 0755 target/release/aipbx-tinyasr "$bin"
+          "$bin" version
+
+          # Verify only standard system libraries are linked (no third-party runtime deps).
+          dyn="$(readelf -d "$bin")"
+          needed="$(awk '/\(NEEDED\)/ { print $NF }' <<<"$dyn")"
+          echo "NEEDED:"
+          echo "$needed"
+          unexpected="$(grep -Ev '^\[(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-[a-z0-9_-]+\.so\.[0-9]+)\]$' <<<"$needed" || true)"
+          [ -z "$unexpected" ] || { echo "unexpected NEEDED libraries: $unexpected" >&2; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tinyasr-${{ matrix.arch }}
+          path: out/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and notices
+        run: |
+          cp LICENSE NOTICE dist/
+          cd dist
+          [ -f aipbx-tinyasr-linux-amd64 ] || { echo "missing amd64 binary" >&2; exit 1; }
+          [ -f aipbx-tinyasr-linux-arm64 ] || { echo "missing arm64 binary" >&2; exit 1; }
+          LC_ALL=C sha256sum aipbx-tinyasr-linux-amd64 aipbx-tinyasr-linux-arm64 LICENSE NOTICE > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+        run: |
+          tag="$REF_NAME"
+          target_args=()
+          if [ "$REF_TYPE" != "tag" ]; then
+            tag="build-$(date -u +%Y%m%d-%H%M)"
+            target_args=(--target "$SHA")
+          fi
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" \
+            "${target_args[@]}" \
+            --title "$tag" \
+            --notes "Prebuilt standalone aipbx-tinyasr (Linux amd64 & arm64) wrapping dkaraush/tinyasr @ 39021c5372df. Licensed under GPL-3.0-or-later (see LICENSE and NOTICE)." \
+            --latest
