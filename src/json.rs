@@ -274,7 +274,21 @@ impl<'a> Parser<'a> {
             if b < 0x20 {
                 return Err("unescaped control character in JSON string".into());
             }
-            let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| "invalid utf-8")?;
+            if b < 0x80 {
+                out.push(b as char);
+                self.pos += 1;
+                continue;
+            }
+            // Decode one multi-byte UTF-8 code point in O(1) without scanning the rest of the buffer.
+            let end = (self.pos + 4).min(self.bytes.len());
+            let rest = match std::str::from_utf8(&self.bytes[self.pos..end]) {
+                Ok(s) => s,
+                Err(e) if e.valid_up_to() > 0 => {
+                    std::str::from_utf8(&self.bytes[self.pos..self.pos + e.valid_up_to()])
+                        .map_err(|_| "invalid utf-8")?
+                }
+                Err(_) => return Err("invalid utf-8".into()),
+            };
             let ch = rest.chars().next().ok_or("unexpected EOF")?;
             out.push(ch);
             self.pos += ch.len_utf8();
@@ -361,5 +375,16 @@ mod tests {
     fn rejects_excessive_depth() {
         let deep = "[".repeat(40) + &"]".repeat(40);
         assert!(parse(&deep).is_err());
+    }
+
+    #[test]
+    fn parses_large_base64_and_adjacent_multibyte_utf8_in_linear_time() {
+        let big = "A".repeat(2_000_000);
+        let payload = format!(r#"{{"cmd":"transcribe","wav_b64":"{big}","note":"ğ€🙂ş"}}"#);
+        let t0 = std::time::Instant::now();
+        let parsed = parse(&payload).unwrap();
+        assert_eq!(parsed.get_str("wav_b64").map(str::len), Some(2_000_000));
+        assert_eq!(parsed.get_str("note"), Some("ğ€🙂ş"));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
     }
 }
