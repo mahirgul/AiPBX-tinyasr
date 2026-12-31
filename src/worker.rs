@@ -11,6 +11,7 @@ use crate::json::{self, Json};
 
 const MAX_LOADED_MODELS: usize = 8;
 const MAX_LINE_BYTES: usize = 36 * 1024 * 1024;
+const LINE_BUF_BASE_CAP: usize = 4096;
 const MAX_PHRASES: usize = 32;
 const MAX_PHRASE_LEN: usize = 64;
 
@@ -194,6 +195,13 @@ fn valid_model_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn reset_line_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > LINE_BUF_BASE_CAP {
+        buf.shrink_to(LINE_BUF_BASE_CAP);
+    }
+}
+
 pub fn run_worker(cfg: WorkerConfig) -> Result<(), String> {
     if !cfg.vad_path.is_file() {
         return Err(format!("VAD file not found: {}", cfg.vad_path.display()));
@@ -219,10 +227,10 @@ pub fn run_worker(cfg: WorkerConfig) -> Result<(), String> {
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
-    let mut line_buf = Vec::with_capacity(4096);
+    let mut line_buf = Vec::with_capacity(LINE_BUF_BASE_CAP);
 
     loop {
-        line_buf.clear();
+        reset_line_buf(&mut line_buf);
         let mut total = 0usize;
         let mut eof = false;
         let mut too_long = false;
@@ -268,10 +276,11 @@ pub fn run_worker(cfg: WorkerConfig) -> Result<(), String> {
             continue;
         }
 
-        let resp = match std::str::from_utf8(&line_buf)
+        let parsed = std::str::from_utf8(&line_buf)
             .map_err(|_| "invalid utf-8 request".to_string())
-            .and_then(json::parse)
-        {
+            .and_then(json::parse);
+        reset_line_buf(&mut line_buf);
+        let resp = match parsed {
             Err(e) => err_json(e),
             Ok(req) => {
                 let cmd = req.get_str("cmd").unwrap_or("");
@@ -400,5 +409,21 @@ fn handle_command(
             }
         }
         _ => err_json("unknown command"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_line_buf_shrinks_oversized_capacity() {
+        let mut buf = Vec::with_capacity(LINE_BUF_BASE_CAP);
+        buf.extend_from_slice(&vec![b'x'; 128 * 1024]);
+        assert!(buf.capacity() >= 128 * 1024);
+
+        reset_line_buf(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), LINE_BUF_BASE_CAP);
     }
 }

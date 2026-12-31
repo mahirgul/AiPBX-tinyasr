@@ -14,6 +14,17 @@ const FMT_ALAW: u16 = 6;
 const FMT_MULAW: u16 = 7;
 const FMT_EXTENSIBLE: u16 = 0xFFFE;
 
+// Full 16-byte KSDATAFORMAT_SUBTYPE_* GUIDs for WAVEFORMATEXTENSIBLE:
+// {00000001-0000-0010-8000-00aa00389b71} (PCM) and {00000003-0000-0010-8000-00aa00389b71} (IEEE_FLOAT).
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+
 #[derive(Debug)]
 pub struct DecodedAudio {
     pub samples: Vec<f32>,
@@ -76,8 +87,18 @@ pub fn decode_wav_bytes(buf: &[u8]) -> Result<DecodedAudio, String> {
                 buf[data_start + 7],
             ]);
             bits_per_sample = u16::from_le_bytes([buf[data_start + 14], buf[data_start + 15]]);
-            audio_fmt = if raw_fmt == FMT_EXTENSIBLE && data_end - data_start >= 40 {
-                u16::from_le_bytes([buf[data_start + 24], buf[data_start + 25]])
+            audio_fmt = if raw_fmt == FMT_EXTENSIBLE {
+                if data_end - data_start < 40 {
+                    return Err("truncated WAVEFORMATEXTENSIBLE fmt chunk".into());
+                }
+                let subformat = &buf[data_start + 24..data_start + 40];
+                if subformat == KSDATAFORMAT_SUBTYPE_PCM {
+                    FMT_PCM
+                } else if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                    FMT_IEEE_FLOAT
+                } else {
+                    return Err("unsupported WAVEFORMATEXTENSIBLE SubFormat GUID".into());
+                }
             } else {
                 raw_fmt
             };
@@ -335,5 +356,60 @@ mod tests {
         assert!(decode_wav_bytes(b"not a wav").is_err());
         assert!(decode_wav_bytes(&make_wav(FMT_PCM, 0, 8000, 16, &[])).is_err());
         assert!(decode_wav_bytes(&make_wav(FMT_PCM, 1, 100, 16, &[])).is_err());
+    }
+
+    fn make_extensible_wav(subformat: &[u8; 16], ch: u16, sr: u32, bits: u16, data: &[u8]) -> Vec<u8> {
+        let block_align = ch * (bits / 8);
+        let byte_rate = sr * (block_align as u32);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(60 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&FMT_EXTENSIBLE.to_le_bytes());
+        out.extend_from_slice(&ch.to_le_bytes());
+        out.extend_from_slice(&sr.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+        out.extend_from_slice(&bits.to_le_bytes()); // wValidBitsPerSample
+        out.extend_from_slice(&0u32.to_le_bytes()); // dwChannelMask
+        out.extend_from_slice(subformat);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn validates_waveformatextensible_subformat_guid() {
+        let pcm_data: Vec<u8> = [8192i16; 16].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let valid_pcm = make_extensible_wav(&KSDATAFORMAT_SUBTYPE_PCM, 1, 16_000, 16, &pcm_data);
+        let dec = decode_wav_bytes(&valid_pcm).unwrap();
+        assert_eq!(dec.samples.len(), 16);
+        assert!((dec.samples[0] - 0.25).abs() < 1e-4);
+
+        let f32_data: Vec<u8> = [0.5f32; 16].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let valid_f32 = make_extensible_wav(&KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, 1, 16_000, 32, &f32_data);
+        let dec_f32 = decode_wav_bytes(&valid_f32).unwrap();
+        assert_eq!(dec_f32.samples.len(), 16);
+        assert!((dec_f32.samples[0] - 0.5).abs() < 1e-6);
+
+        // Corrupted GUID tail (bytes 28..40) must be rejected even when prefix is 0x0001.
+        let mut bad_tail = KSDATAFORMAT_SUBTYPE_PCM;
+        bad_tail[15] ^= 0x01;
+        let wav_bad_tail = make_extensible_wav(&bad_tail, 1, 16_000, 16, &pcm_data);
+        assert!(decode_wav_bytes(&wav_bad_tail).is_err());
+
+        // Corrupted upper 16 bits of Data1 (bytes 26..28) must also be rejected.
+        let mut bad_data1_hi = KSDATAFORMAT_SUBTYPE_PCM;
+        bad_data1_hi[2] = 0x01;
+        let wav_bad_hi = make_extensible_wav(&bad_data1_hi, 1, 16_000, 16, &pcm_data);
+        assert!(decode_wav_bytes(&wav_bad_hi).is_err());
+
+        // Truncated WAVEFORMATEXTENSIBLE fmt chunk (< 40 bytes) must be rejected.
+        assert!(decode_wav_bytes(&make_wav(FMT_EXTENSIBLE, 1, 16_000, 16, &pcm_data)).is_err());
     }
 }
